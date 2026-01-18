@@ -28,6 +28,20 @@ public partial interface IOrderProcessingService
     Task<PlaceOrderResult> PlaceOrderAsync(ProcessPaymentRequest processPaymentRequest);
 
     /// <summary>
+    /// Places an order using a pre-built order container.
+    /// This overload allows plugins to construct orders from in-memory data
+    /// without requiring database cart staging.
+    /// </summary>
+    /// <param name="processPaymentRequest">Process payment request</param>
+    /// <param name="details">Pre-built order placement container with cart items and totals</param>
+    /// <param name="options">Options controlling order placement behavior (optional)</param>
+    /// <returns>
+    /// A task that represents the asynchronous operation
+    /// The task result contains the place order result
+    /// </returns>
+    Task<PlaceOrderResult> PlaceOrderAsync(ProcessPaymentRequest processPaymentRequest, PlaceOrderContainer details, PlaceOrderOptions options = null);
+
+    /// <summary>
     /// Update order totals
     /// </summary>
     /// <param name="updateOrderParameters">Parameters for the updating order</param>

@@ -1247,12 +1247,26 @@ public partial class OrderProcessingService : IOrderProcessingService
     }
 
     /// <summary>
+    /// Called after an order item is created but before it is inserted into the database.
+    /// Override this method to set additional properties on the order item.
+    /// </summary>
+    /// <param name="orderItem">The order item being created</param>
+    /// <param name="cartItem">The source shopping cart item</param>
+    /// <param name="details">The place order container</param>
+    /// <returns>A task that represents the asynchronous operation</returns>
+    protected virtual Task OnOrderItemCreatingAsync(OrderItem orderItem, ShoppingCartItem cartItem, PlaceOrderContainer details)
+    {
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
     /// Move shopping cart items to order items
     /// </summary>
     /// <param name="details">Place order container</param>
     /// <param name="order">Order</param>
+    /// <param name="options">Place order options (optional)</param>
     /// <returns>A task that represents the asynchronous operation</returns>
-    protected virtual async Task MoveShoppingCartItemsToOrderItemsAsync(PlaceOrderContainer details, Order order)
+    protected virtual async Task MoveShoppingCartItemsToOrderItemsAsync(PlaceOrderContainer details, Order order, PlaceOrderOptions options = null)
     {
         foreach (var sc in details.Cart)
         {
@@ -1301,19 +1315,26 @@ public partial class OrderProcessingService : IOrderProcessingService
                 RentalEndDateUtc = sc.RentalEndDateUtc
             };
 
+            //allow plugins to set additional properties before insertion
+            await OnOrderItemCreatingAsync(orderItem, sc, details);
+
             await _orderService.InsertOrderItemAsync(orderItem);
 
             //gift cards
             await AddGiftCardsAsync(product, sc.AttributesXml, sc.Quantity, orderItem, scUnitPriceExclTax.price);
 
             //inventory
-            await _productService.AdjustInventoryAsync(product, -sc.Quantity, sc.AttributesXml,
-                string.Format(await _localizationService.GetResourceAsync("Admin.StockQuantityHistory.Messages.PlaceOrder"), order.Id));
+            if (options?.SkipInventoryAdjustment != true)
+            {
+                await _productService.AdjustInventoryAsync(product, -sc.Quantity, sc.AttributesXml,
+                    string.Format(await _localizationService.GetResourceAsync("Admin.StockQuantityHistory.Messages.PlaceOrder"), order.Id));
+            }
 
             await _eventPublisher.PublishAsync(new ShoppingCartItemMovedToOrderItemEvent(sc, orderItem));
         }
 
-        await _shoppingCartService.ClearShoppingCartAsync(details.Customer, order.StoreId);
+        if (options?.SkipCartClearing != true)
+            await _shoppingCartService.ClearShoppingCartAsync(details.Customer, order.StoreId);
     }
 
     /// <summary>
@@ -1656,6 +1677,101 @@ public partial class OrderProcessingService : IOrderProcessingService
         {
             mutex.ReleaseMutex();
         }
+
+        return result;
+    }
+
+    /// <summary>
+    /// Places an order using a pre-built order container.
+    /// This overload allows plugins to construct orders from in-memory data
+    /// without requiring database cart staging.
+    /// </summary>
+    /// <param name="processPaymentRequest">Process payment request</param>
+    /// <param name="details">Pre-built order placement container with cart items and totals</param>
+    /// <param name="options">Options controlling order placement behavior (optional)</param>
+    /// <returns>
+    /// A task that represents the asynchronous operation
+    /// The task result contains the place order result
+    /// </returns>
+    public virtual async Task<PlaceOrderResult> PlaceOrderAsync(ProcessPaymentRequest processPaymentRequest, PlaceOrderContainer details, PlaceOrderOptions options = null)
+    {
+        ArgumentNullException.ThrowIfNull(processPaymentRequest);
+        ArgumentNullException.ThrowIfNull(details);
+
+        if (processPaymentRequest.OrderGuid == Guid.Empty)
+            throw new Exception("Order GUID is not generated");
+
+        options ??= PlaceOrderOptions.Default;
+
+        var result = new PlaceOrderResult();
+
+        try
+        {
+            var processPaymentResult =
+                await GetProcessPaymentResultAsync(processPaymentRequest, details)
+                ?? throw new NopException("processPaymentResult is not available");
+
+            if (processPaymentResult.Success)
+            {
+                var order = await SaveOrderDetailsAsync(processPaymentRequest, processPaymentResult, details);
+                result.PlacedOrder = order;
+
+                //move shopping cart items to order items
+                await MoveShoppingCartItemsToOrderItemsAsync(details, order, options);
+
+                //discount usage history
+                await SaveDiscountUsageHistoryAsync(details, order);
+
+                //gift card usage history
+                await SaveGiftCardUsageHistoryAsync(details, order);
+
+                //recurring orders
+                if (details.IsRecurringShoppingCart)
+                    await CreateFirstRecurringPaymentAsync(processPaymentRequest, order);
+
+                //notifications
+                if (!options.SkipNotifications)
+                    await SendNotificationsAndSaveNotesAsync(order);
+
+                //reset checkout data (only if not skipping cart clearing)
+                if (!options.SkipCartClearing)
+                {
+                    await _customerService.ResetCheckoutDataAsync(details.Customer,
+                        processPaymentRequest.StoreId, clearCouponCodes: true, clearCheckoutAttributes: true);
+                }
+
+                await _customerActivityService.InsertActivityAsync("PublicStore.PlaceOrder",
+                    string.Format(await _localizationService.GetResourceAsync("ActivityLog.PublicStore.PlaceOrder"),
+                        order.Id), order);
+
+                //raise event
+                await _eventPublisher.PublishAsync(new OrderPlacedEvent(order));
+
+                //check order status
+                await CheckOrderStatusAsync(order);
+
+                if (order.PaymentStatus == PaymentStatus.Paid)
+                    await ProcessOrderPaidAsync(order);
+            }
+            else
+                foreach (var paymentError in processPaymentResult.Errors)
+                    result.AddError(string.Format(
+                        await _localizationService.GetResourceAsync("Checkout.PaymentError"), paymentError));
+        }
+        catch (Exception exc)
+        {
+            await _logger.ErrorAsync(exc.Message, exc);
+            result.AddError(exc.Message);
+        }
+
+        if (result.Success)
+            return result;
+
+        //log errors
+        var logError = result.Errors.Aggregate("Error while placing order. ",
+            (current, next) => $"{current}Error {result.Errors.IndexOf(next) + 1}: {next}. ");
+        var customer = await _customerService.GetCustomerByIdAsync(processPaymentRequest.CustomerId);
+        await _logger.ErrorAsync(logError, customer: customer);
 
         return result;
     }
@@ -3301,198 +3417,6 @@ public partial class OrderProcessingService : IOrderProcessingService
 
         var json = JsonConvert.SerializeObject(processPaymentRequest);
         await _genericAttributeService.SaveAttributeAsync(customer, NopCustomerDefaults.ProcessPaymentRequestAttribute, json, store.Id);
-    }
-
-    #endregion
-
-    #region Nested class
-
-    /// <summary>
-    /// PlaceOrder container
-    /// </summary>
-    protected partial class PlaceOrderContainer
-    {
-        public PlaceOrderContainer()
-        {
-            Cart = new List<ShoppingCartItem>();
-            AppliedDiscounts = new List<Discount>();
-            AppliedGiftCards = new List<AppliedGiftCard>();
-        }
-
-        /// <summary>
-        /// Customer
-        /// </summary>
-        public Customer Customer { get; set; }
-
-        /// <summary>
-        /// Customer language
-        /// </summary>
-        public Language CustomerLanguage { get; set; }
-
-        /// <summary>
-        /// Affiliate identifier
-        /// </summary>
-        public int AffiliateId { get; set; }
-
-        /// <summary>
-        /// TAx display type
-        /// </summary>
-        public TaxDisplayType CustomerTaxDisplayType { get; set; }
-
-        /// <summary>
-        /// Selected currency
-        /// </summary>
-        public string CustomerCurrencyCode { get; set; }
-
-        /// <summary>
-        /// Customer currency rate
-        /// </summary>
-        public decimal CustomerCurrencyRate { get; set; }
-
-        /// <summary>
-        /// Billing address
-        /// </summary>
-        public Address BillingAddress { get; set; }
-
-        /// <summary>
-        /// Shipping address
-        /// </summary>
-        public Address ShippingAddress { get; set; }
-
-        /// <summary>
-        /// Shipping status
-        /// </summary>
-        public ShippingStatus ShippingStatus { get; set; }
-
-        /// <summary>
-        /// Selected shipping method
-        /// </summary>
-        public string ShippingMethodName { get; set; }
-
-        /// <summary>
-        /// Shipping rate computation method system name
-        /// </summary>
-        public string ShippingRateComputationMethodSystemName { get; set; }
-
-        /// <summary>
-        /// Is pickup in store selected?
-        /// </summary>
-        public bool PickupInStore { get; set; }
-
-        /// <summary>
-        /// Selected pickup address
-        /// </summary>
-        public Address PickupAddress { get; set; }
-
-        /// <summary>
-        /// Is recurring shopping cart
-        /// </summary>
-        public bool IsRecurringShoppingCart { get; set; }
-
-        /// <summary>
-        /// Initial order (used with recurring payments)
-        /// </summary>
-        public Order InitialOrder { get; set; }
-
-        /// <summary>
-        /// Checkout attributes
-        /// </summary>
-        public string CheckoutAttributeDescription { get; set; }
-
-        /// <summary>
-        /// Shopping cart
-        /// </summary>
-        public string CheckoutAttributesXml { get; set; }
-
-        /// <summary>
-        /// 
-        /// </summary>
-        public IList<ShoppingCartItem> Cart { get; set; }
-
-        /// <summary>
-        /// Applied discounts
-        /// </summary>
-        public List<Discount> AppliedDiscounts { get; set; }
-
-        /// <summary>
-        /// Applied gift cards
-        /// </summary>
-        public List<AppliedGiftCard> AppliedGiftCards { get; set; }
-
-        /// <summary>
-        /// Order subtotal (incl tax)
-        /// </summary>
-        public decimal OrderSubTotalInclTax { get; set; }
-
-        /// <summary>
-        /// Order subtotal (excl tax)
-        /// </summary>
-        public decimal OrderSubTotalExclTax { get; set; }
-
-        /// <summary>
-        /// Subtotal discount (incl tax)
-        /// </summary>
-        public decimal OrderSubTotalDiscountInclTax { get; set; }
-
-        /// <summary>
-        /// Subtotal discount (excl tax)
-        /// </summary>
-        public decimal OrderSubTotalDiscountExclTax { get; set; }
-
-        /// <summary>
-        /// Shipping (incl tax)
-        /// </summary>
-        public decimal OrderShippingTotalInclTax { get; set; }
-
-        /// <summary>
-        /// Shipping (excl tax)
-        /// </summary>
-        public decimal OrderShippingTotalExclTax { get; set; }
-
-        /// <summary>
-        /// Payment additional fee (incl tax)
-        /// </summary>
-        public decimal PaymentAdditionalFeeInclTax { get; set; }
-
-        /// <summary>
-        /// Payment additional fee (excl tax)
-        /// </summary>
-        public decimal PaymentAdditionalFeeExclTax { get; set; }
-
-        /// <summary>
-        /// Tax
-        /// </summary>
-        public decimal OrderTaxTotal { get; set; }
-
-        /// <summary>
-        /// VAT number
-        /// </summary>
-        public string VatNumber { get; set; }
-
-        /// <summary>
-        /// Tax rates
-        /// </summary>
-        public string TaxRates { get; set; }
-
-        /// <summary>
-        /// Order total discount amount
-        /// </summary>
-        public decimal OrderDiscountAmount { get; set; }
-
-        /// <summary>
-        /// Redeemed reward points
-        /// </summary>
-        public int RedeemedRewardPoints { get; set; }
-
-        /// <summary>
-        /// Redeemed reward points amount
-        /// </summary>
-        public decimal RedeemedRewardPointsAmount { get; set; }
-
-        /// <summary>
-        /// Order total
-        /// </summary>
-        public decimal OrderTotal { get; set; }
     }
 
     #endregion
