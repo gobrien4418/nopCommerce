@@ -1260,6 +1260,19 @@ public partial class OrderProcessingService : IOrderProcessingService
     }
 
     /// <summary>
+    /// Called after an order item has been inserted into the database.
+    /// Override this method to create linked/extension records that require the order item ID.
+    /// </summary>
+    /// <param name="orderItem">The order item that was created (with Id populated)</param>
+    /// <param name="cartItem">The source shopping cart item</param>
+    /// <param name="details">The place order container</param>
+    /// <returns>A task that represents the asynchronous operation</returns>
+    protected virtual Task OnOrderItemCreatedAsync(OrderItem orderItem, ShoppingCartItem cartItem, PlaceOrderContainer details)
+    {
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
     /// Move shopping cart items to order items
     /// </summary>
     /// <param name="details">Place order container</param>
@@ -1319,6 +1332,9 @@ public partial class OrderProcessingService : IOrderProcessingService
             await OnOrderItemCreatingAsync(orderItem, sc, details);
 
             await _orderService.InsertOrderItemAsync(orderItem);
+
+            //allow plugins to create linked/extension records after insertion
+            await OnOrderItemCreatedAsync(orderItem, sc, details);
 
             //gift cards
             await AddGiftCardsAsync(product, sc.AttributesXml, sc.Quantity, orderItem, scUnitPriceExclTax.price);
